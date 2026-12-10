@@ -4,22 +4,31 @@
 # ///
 """MCP server that lets Claude consult Gemini through the Antigravity CLI (`agy`).
 
-Gemini runs in agy's read-only `plan` mode: it can read files in the given
-workspace and search the web, but it cannot edit anything or run commands.
+The consulting tools run agy in read-only `plan` mode: Gemini can read files in the
+given workspace and search the web, but cannot edit anything or run commands.
+The `gemini_code` tools run agy in `accept-edits` mode so Gemini can write code, by
+default in a throwaway git worktree whose changes are applied back only on request.
 """
 
 import asyncio
 import json
 import os
 import shutil
+import secrets
 import signal
+import tempfile
+import time
 
 from mcp.server.fastmcp import FastMCP
 
 AGY = os.environ.get("AGY_BIN") or shutil.which("agy") or os.path.expanduser("~/.local/bin/agy")
-DEFAULT_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash-high")
+MODEL_OVERRIDE = os.environ.get("GEMINI_MODEL")  # unset: pick from `agy models`
 TIMEOUT_S = int(os.environ.get("AGY_TIMEOUT", "600"))
-EFFORTS = ("low", "medium", "high")
+CODE_TIMEOUT_S = int(os.environ.get("AGY_CODE_TIMEOUT", str(TIMEOUT_S)))
+CODE_DIR = os.path.expanduser(os.environ.get("GEMINI_CODE_DIR", "~/.cache/gemini-agy-mcp/runs"))
+MAX_DIFF_CHARS = int(os.environ.get("GEMINI_CODE_MAX_DIFF", "40000"))
+EFFORTS = ("low", "medium", "high", "xhigh")
+_default_model: str | None = None
 
 mcp = FastMCP("gemini")
 
@@ -67,6 +76,34 @@ MEDIA_PREAMBLE = (
     "see; if a file cannot be opened or is unreadable, say so instead of guessing."
 )
 
+CODE_PREAMBLE = (
+    "You are a senior software engineer implementing a task handed to you by another AI "
+    "assistant. Work directly in the files of the current workspace. Rules: follow the existing "
+    "code style and conventions; make the smallest change that fully does the task; do not touch "
+    "unrelated files; do not reformat code you are not changing; add or update tests when the "
+    "project has them. Do NOT run git commit, git push, git checkout/switch/reset/stash or create "
+    "branches: leave your changes uncommitted in the working tree."
+)
+
+CODE_REPORT_NOTE = (
+    "When done, reply with a SHORT report (no code, the caller sees the diff separately): "
+    "1) what you changed and why, one line per file; 2) commands you ran (build/tests) and their "
+    "actual result, quoting the key output lines; 3) anything you could not finish, assumptions "
+    "you made, and risks. Never claim a test passed unless you ran it and saw it pass."
+)
+
+CODE_TOOLING_COMMANDS = (
+    "Operating notes: you are running headless. You can view and edit files, and you can run "
+    "shell commands (build, tests, linters) in the workspace. Do not run interactive or "
+    "long-lived commands (servers, watch modes, editors); add flags so commands exit on their own."
+)
+
+CODE_TOOLING_NO_COMMANDS = (
+    "Operating notes: you are running headless. You can view and edit files, but shell commands "
+    "are disabled and will be denied, so do not try them; you cannot run tests. Use your file "
+    "tools (view_file, list_dir, grep_search, find_by_name, edit tools) only."
+)
+
 EMPTY_RETRY_MSG = (
     "Your previous reply reached the caller EMPTY (shell commands are unavailable in this mode "
     "and plan files are not delivered). Write your complete answer directly in this reply as "
@@ -78,12 +115,37 @@ class AgyError(Exception):
     pass
 
 
-def _pick_model(model: str | None, effort: str | None) -> str:
-    # agy encodes Gemini effort in the model id (gemini-3.8-flash-low|medium|high); its --effort
-    # flag rejects levels the chosen model doesn't have, so we keep using the model suffix.
+async def _discover_default_model() -> str:
+    """GEMINI_MODEL, else the first `-high` model `agy models` lists (model ids change often)."""
+    global _default_model
+    if MODEL_OVERRIDE:
+        return MODEL_OVERRIDE
+    if _default_model:
+        return _default_model
+    proc = await asyncio.create_subprocess_exec(
+        AGY, "models", stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT, start_new_session=True)
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=60)
+    except asyncio.TimeoutError:
+        os.killpg(proc.pid, signal.SIGKILL)
+        await proc.wait()
+        raise AgyError("`agy models` timed out; set GEMINI_MODEL")
+    ids = [ln.split("\t", 1)[0].strip() for ln in out.decode(errors="replace").splitlines()
+           if "\t" in ln and ln.split("\t", 1)[0].strip()]
+    if not ids:
+        raise AgyError("could not list agy models; set GEMINI_MODEL. agy said:\n"
+                       + out.decode(errors="replace")[-800:])
+    _default_model = next((i for i in ids if i.endswith("-high")), ids[0])
+    return _default_model
+
+
+async def _pick_model(model: str | None, effort: str | None) -> str:
+    # agy encodes Gemini effort in the model id (gemini-4-hydrogen-low|medium|high|xhigh); its
+    # --effort flag rejects levels the chosen model doesn't have, so we use the model suffix.
     if effort is not None and effort not in EFFORTS:
         raise AgyError(f"effort must be one of {', '.join(EFFORTS)} (got {effort!r})")
-    base = model or DEFAULT_MODEL
+    base = model or await _discover_default_model()
     if effort and base.rsplit("-", 1)[-1] in EFFORTS:
         return base.rsplit("-", 1)[0] + "-" + effort
     return base
@@ -128,9 +190,12 @@ def _parse_result(stdout: str) -> dict | None:
 
 
 async def _agy_once(prompt: str, cwd: str, model: str, conversation_id: str | None,
-                    json_schema: str | None, extra_dirs: list[str]) -> dict:
+                    json_schema: str | None, extra_dirs: list[str], mode: str = "plan",
+                    settings: dict | None = None, timeout_s: int = TIMEOUT_S) -> dict:
     args = [AGY, "--input-format", "stream-json", "--output-format", "stream-json",
-            "--mode", "plan", "--model", model, "--print-timeout", f"{TIMEOUT_S}s"]
+            "--mode", mode, "--model", model, "--print-timeout", f"{timeout_s}s"]
+    if settings:
+        args += ["--settings", json.dumps(settings)]
     if conversation_id:
         args += ["--conversation", conversation_id]
     if json_schema:
@@ -144,7 +209,7 @@ async def _agy_once(prompt: str, cwd: str, model: str, conversation_id: str | No
         *args, cwd=cwd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE, start_new_session=True)
     try:
-        out, err = await asyncio.wait_for(proc.communicate(stdin), timeout=TIMEOUT_S + 30)
+        out, err = await asyncio.wait_for(proc.communicate(stdin), timeout=timeout_s + 30)
     except (asyncio.TimeoutError, asyncio.CancelledError) as e:
         try:
             os.killpg(proc.pid, signal.SIGKILL)  # agy and anything it spawned
@@ -153,7 +218,7 @@ async def _agy_once(prompt: str, cwd: str, model: str, conversation_id: str | No
         await proc.wait()
         if isinstance(e, asyncio.CancelledError):
             raise
-        raise AgyError(f"agy timed out after {TIMEOUT_S}s")
+        raise AgyError(f"agy timed out after {timeout_s}s")
 
     result = _parse_result(out.decode(errors="replace"))
     if result is None:
@@ -178,7 +243,7 @@ async def _call(prompt: str, workspace: str | None, model: str | None, effort: s
         prompt += ("\n\nYour final answer must be JSON matching this schema. The schema describes "
                    "the ANSWER to the question above (its subject matter), never your own tool "
                    "calls or process:\n" + json_schema)
-    model_id = _pick_model(model, effort)
+    model_id = await _pick_model(model, effort)
 
     result = await _agy_once(prompt, cwd, model_id, conversation_id, json_schema, extra_dirs)
     if not _has_answer(result, json_schema) and result.get("conversation_id"):
@@ -314,6 +379,300 @@ async def follow_up(conversation_id: str, message: str, context: str | None = No
                             workspace, model, effort, conversation_id, files)
 
 
+# ---------------------------------------------------------------------------------------------
+# Coding: Gemini edits files (agy accept-edits mode). By default it works in a detached git
+# worktree made from a snapshot of the caller's working tree (tracked changes + untracked,
+# non-ignored files), so the caller's checkout is untouched until gemini_code_apply.
+# ---------------------------------------------------------------------------------------------
+
+_GIT_ID_ENV = {"GIT_AUTHOR_NAME": "gemini-agy-mcp", "GIT_AUTHOR_EMAIL": "gemini-agy-mcp@localhost",
+               "GIT_COMMITTER_NAME": "gemini-agy-mcp",
+               "GIT_COMMITTER_EMAIL": "gemini-agy-mcp@localhost"}
+
+
+async def _run(args: list[str], cwd: str, env: dict | None = None, check: bool = True,
+               timeout: int = 600) -> tuple[int, str, str]:
+    proc = await asyncio.create_subprocess_exec(
+        *args, cwd=cwd, env={**os.environ, **(env or {})}, stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True)
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        await proc.wait()
+        raise
+    o, e = out.decode(errors="replace"), err.decode(errors="replace")
+    if check and proc.returncode:
+        raise AgyError(f"`{' '.join(args[:4])}` failed (exit {proc.returncode}): {e.strip()[-1500:]}")
+    return proc.returncode, o, e
+
+
+async def _git(cwd: str, *args: str, env: dict | None = None, check: bool = True) -> str:
+    return (await _run(["git", *args], cwd, env=env, check=check))[1]
+
+
+async def _repo_root(path: str) -> str | None:
+    rc, out, _ = await _run(["git", "rev-parse", "--show-toplevel"], path, check=False)
+    return out.strip() if rc == 0 else None
+
+
+async def _snapshot_tree(repo: str, exclude: list[str] | None = None) -> str:
+    """Tree id of the working tree (tracked + untracked, non-ignored), without touching the
+    real index. Starts from a copy of the index so `add -A` is fast on large repos."""
+    idx = os.path.join(repo, (await _git(repo, "rev-parse", "--git-path", "index")).strip())
+    fd, tmp = tempfile.mkstemp(prefix="gemini-idx-")
+    os.close(fd)
+    try:
+        if os.path.exists(idx):
+            shutil.copyfile(idx, tmp)
+        else:
+            os.unlink(tmp)
+        env = {"GIT_INDEX_FILE": tmp}
+        pathspec = ["--", "."] + [f":(exclude){x}" for x in exclude or []]
+        await _git(repo, "add", "-A", *pathspec, env=env)
+        return (await _git(repo, "write-tree", env=env)).strip()
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+async def _snapshot_commit(repo: str) -> str:
+    tree = await _snapshot_tree(repo)
+    rc, head, _ = await _run(["git", "rev-parse", "--verify", "-q", "HEAD"], repo, check=False)
+    parent = ["-p", head.strip()] if rc == 0 else []
+    return (await _git(repo, "commit-tree", tree, *parent, "-m", "gemini_code base snapshot",
+                       env=_GIT_ID_ENV)).strip()
+
+
+def _state_path(run_id: str) -> str:
+    if not run_id or "/" in run_id or run_id.startswith("."):
+        raise AgyError(f"invalid run_id: {run_id!r}")
+    return os.path.join(CODE_DIR, run_id, "state.json")
+
+
+def _load_state(run_id: str) -> dict:
+    path = _state_path(run_id)
+    if not os.path.exists(path):
+        raise AgyError(f"unknown run_id {run_id!r} (already applied or discarded?)")
+    with open(path) as f:
+        return json.load(f)
+
+
+def _save_state(st: dict) -> None:
+    with open(_state_path(st["run_id"]), "w") as f:
+        json.dump(st, f, indent=2)
+
+
+async def _run_changes(st: dict) -> tuple[str, str, str]:
+    """(diffstat, name-status, binary patch) of everything changed since the run's base."""
+    if not st.get("base"):
+        return "", "", ""
+    tree = await _snapshot_tree(st["git_root"], st.get("links"))
+    stat = await _git(st["git_root"], "diff", "--stat=120", st["base"], tree)
+    names = await _git(st["git_root"], "diff", "--name-status", st["base"], tree)
+    patch = await _git(st["git_root"], "diff", "--binary", st["base"], tree)
+    with open(os.path.join(CODE_DIR, st["run_id"], "changes.patch"), "w") as f:
+        f.write(patch)
+    return stat, names, patch
+
+
+async def _new_run(workspace: str, isolation: str, link_paths: list[str] | None) -> dict:
+    if isolation not in ("worktree", "in_place"):
+        raise AgyError("isolation must be 'worktree' or 'in_place'")
+    repo = await _repo_root(workspace)
+    if repo is None and isolation == "worktree":
+        raise AgyError(f"{workspace} is not in a git repository; use isolation='in_place' "
+                       "(changes then can't be diffed or discarded by this tool)")
+    name = os.path.basename((repo or workspace).rstrip("/")) or "ws"
+    run_id = f"{name}-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}"
+    run_dir = os.path.join(CODE_DIR, run_id)
+    os.makedirs(run_dir)
+    st = {"run_id": run_id, "isolation": isolation, "repo": repo, "workspace": workspace,
+          "base": None, "conversation_id": None, "created": time.time(), "links": []}
+    if repo:
+        st["base"] = await _snapshot_commit(repo)
+    if isolation == "worktree":
+        wt = os.path.join(run_dir, "wt")
+        await _git(repo, "worktree", "add", "--detach", wt, st["base"])
+        rel = os.path.relpath(workspace, repo)
+        st["git_root"], st["workdir"] = wt, os.path.normpath(os.path.join(wt, rel))
+        for lp in link_paths or []:  # ignored deps the build needs (node_modules, local.properties)
+            src = os.path.abspath(os.path.join(repo, lp))
+            dst = os.path.join(wt, os.path.relpath(src, repo))
+            if os.path.commonpath([src, repo]) != repo or not os.path.exists(src):
+                raise AgyError(f"link_paths entry not found inside the repo: {lp}")
+            st["links"].append(os.path.relpath(src, repo))
+            if not os.path.lexists(dst):
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                os.symlink(src, dst)
+    else:
+        st["git_root"], st["workdir"] = repo, workspace
+    _save_state(st)
+    return st
+
+
+async def _remove_run(st: dict) -> None:
+    if st["isolation"] == "worktree":
+        await _git(st["repo"], "worktree", "remove", "--force", st["git_root"], check=False)
+        await _git(st["repo"], "worktree", "prune", check=False)
+    shutil.rmtree(os.path.join(CODE_DIR, st["run_id"]), ignore_errors=True)
+
+
+@mcp.tool()
+async def gemini_code(task: str, workspace: str | None = None, files: list[str] | None = None,
+                      context: str | None = None, run_id: str | None = None,
+                      isolation: str = "worktree", allow_commands: bool = True,
+                      link_paths: list[str] | None = None, model: str | None = None,
+                      effort: str | None = None) -> str:
+    """Have Gemini WRITE CODE: implement a feature, fix a bug, write tests, refactor. Gemini edits
+    files itself and (if allow_commands) runs builds/tests, so Claude spends few tokens.
+
+    isolation="worktree" (default): Gemini works in a separate git worktree made from a snapshot of
+    the current working tree (uncommitted + untracked files included); the caller's checkout is
+    untouched. Review the returned diff, then call gemini_code_apply(run_id) or
+    gemini_code_discard(run_id). Ignored files (node_modules, local.properties, build outputs) are
+    not in the worktree: list ones the build needs in `link_paths` (repo-relative) to symlink them.
+    isolation="in_place": Gemini edits the workspace directly (needed e.g. inside an AOSP tree where
+    builds depend on the surrounding checkout); the diff is still reported if it is a git repo.
+
+    To iterate (fix test failures, address review comments), call again with the same `run_id` and
+    the feedback as `task`: Gemini continues in the same worktree and conversation. The returned
+    diff is always cumulative since the run started. allow_commands=False denies shell commands.
+    Write `task` as a precise spec: goal, files/areas, acceptance criteria, how to build/test."""
+    try:
+        if run_id:
+            st = _load_state(run_id)
+        else:
+            st = await _new_run(_resolve_workspace(workspace), isolation, link_paths)
+        cwd = st["workdir"]
+        paths, extra_dirs = _resolve_files(files, st["workspace"])
+        if st["isolation"] == "worktree":  # point Gemini at the worktree copies of the files
+            paths = [os.path.join(st["git_root"], os.path.relpath(p, st["repo"]))
+                     if os.path.commonpath([p, st["repo"]]) == st["repo"] else p for p in paths]
+            extra_dirs = [d for d in extra_dirs if os.path.commonpath([d, st["repo"]]) != st["repo"]]
+        prompt = _join(None if st["conversation_id"] else CODE_PREAMBLE,
+                       f"Task:\n{task}", context and f"Additional context:\n{context}")
+        if paths:
+            prompt += "\n\nStart by reading these files:\n" + "\n".join(f"- {p}" for p in paths)
+        prompt += "\n\n" + (CODE_TOOLING_COMMANDS if allow_commands else CODE_TOOLING_NO_COMMANDS)
+        prompt += "\n\n" + CODE_REPORT_NOTE
+        perm = "allow" if allow_commands else "deny"
+        model_id = await _pick_model(model, effort)
+    except AgyError as e:
+        return f"Error: {e}"
+
+    error, response = None, ""
+    try:
+        result = await _agy_once(prompt, cwd, model_id, st["conversation_id"], None, extra_dirs,
+                                 mode="accept-edits",
+                                 settings={"permissions": {perm: ["command(*)"]}},
+                                 timeout_s=CODE_TIMEOUT_S)
+        response = (result.get("response") or "").strip()
+        st["conversation_id"] = result.get("conversation_id") or st["conversation_id"]
+        _save_state(st)
+    except AgyError as e:
+        error = str(e)
+
+    try:
+        stat, names, patch = await _run_changes(st)
+    except AgyError as e:
+        stat, names, patch = "", "", ""
+        error = (error + "\n" if error else "") + f"could not compute diff: {e}"
+
+    out = []
+    if error:
+        out.append(f"**Gemini run error:** {error}\n(Any edits made before the error are kept.)")
+    out.append("## Gemini's report\n" + (response or "(no report)"))
+    if not st.get("base"):
+        out.append("## Changes\nNot a git repository, so changes can't be listed. Inspect the files.")
+    elif not patch:
+        out.append("## Changes\nNo files changed.")
+    else:
+        out.append("## Changes\n```\n" + names.strip() + "\n\n" + stat.strip() + "\n```")
+        if len(patch) <= MAX_DIFF_CHARS:
+            out.append("## Diff\n```diff\n" + patch.rstrip() + "\n```")
+        else:
+            out.append(f"## Diff\nToo large to inline ({len(patch)} chars). Full patch: "
+                       f"{os.path.join(CODE_DIR, st['run_id'], 'changes.patch')}")
+    nxt = [f"run_id: {st['run_id']}", f"workdir: {st['workdir']}",
+           f"gemini conversation_id: {st['conversation_id']}"]
+    if st["isolation"] == "worktree":
+        nxt.append(f"Next: run tests in the workdir, iterate with gemini_code(run_id=..., task=...), "
+                   f"then gemini_code_apply(run_id) to copy the changes into {st['repo']}, "
+                   f"or gemini_code_discard(run_id).")
+    else:
+        nxt.append("Edits are already in the workspace. Iterate with gemini_code(run_id=..., "
+                   "task=...); call gemini_code_discard(run_id) when done to drop run metadata.")
+    out.append("---\n" + "\n".join(nxt))
+    return "\n\n".join(out)
+
+
+@mcp.tool()
+async def gemini_code_apply(run_id: str, keep_run: bool = False) -> str:
+    """Apply a gemini_code worktree run's changes to the original repository's working tree
+    (not staged, not committed), then remove the worktree unless keep_run. Fails cleanly if the
+    patch does not apply; it falls back to a 3-way merge, which may leave conflict markers."""
+    try:
+        st = _load_state(run_id)
+        if st["isolation"] != "worktree":
+            return "This run edited the workspace in place; there is nothing to apply."
+        stat, _, patch = await _run_changes(st)
+        if not patch:
+            if not keep_run:
+                await _remove_run(st)
+            return "No changes to apply." + ("" if keep_run else " Run removed.")
+        pfile = os.path.join(CODE_DIR, run_id, "changes.patch")
+        rc, _, err = await _run(["git", "apply", "--binary", "--whitespace=nowarn", pfile],
+                                st["repo"], check=False)
+        how = "applied cleanly"
+        if rc:
+            rc3, o3, err3 = await _run(["git", "apply", "--3way", "--binary", pfile],
+                                       st["repo"], check=False)
+            if rc3:
+                return (f"Error: patch does not apply to {st['repo']} (the files changed since the "
+                        f"run started).\nplain apply: {err.strip()[-800:]}\n3-way: "
+                        f"{(o3 + err3).strip()[-800:]}\nThe run is kept; patch: {pfile}")
+            how = ("applied with a 3-way merge; the applied files are STAGED and may contain "
+                   "conflict markers, check `git status` / `git diff --cached`")
+        if not keep_run:
+            await _remove_run(st)
+        return (f"Changes {how} to {st['repo']}.\n```\n{stat.strip()}\n```"
+                + ("" if keep_run else "\nWorktree and run removed."))
+    except AgyError as e:
+        return f"Error: {e}"
+
+
+@mcp.tool()
+async def gemini_code_discard(run_id: str) -> str:
+    """Delete a gemini_code run: removes its worktree and metadata. For an in_place run only the
+    metadata is removed; the edits stay in the workspace (revert them with git if unwanted)."""
+    try:
+        st = _load_state(run_id)
+        await _remove_run(st)
+    except AgyError as e:
+        return f"Error: {e}"
+    return f"Run {run_id} discarded."
+
+
+@mcp.tool()
+async def gemini_code_runs() -> str:
+    """List gemini_code runs that have not been applied or discarded."""
+    if not os.path.isdir(CODE_DIR):
+        return "No runs."
+    rows = []
+    for rid in sorted(os.listdir(CODE_DIR)):
+        try:
+            st = _load_state(rid)
+        except (AgyError, OSError, json.JSONDecodeError):
+            continue
+        rows.append(f"- {rid}  [{st['isolation']}]  repo={st['repo'] or st['workspace']}  "
+                    f"workdir={st['workdir']}")
+    return "\n".join(rows) or "No runs."
+
+
 @mcp.tool()
 async def agy_info(category: str = "models") -> str:
     """List what the local agy install offers: `models` (valid values for the `model` argument),
@@ -333,7 +692,10 @@ async def agy_info(category: str = "models") -> str:
         return "Error: agy timed out"
     text = out.decode(errors="replace").strip()
     if category == "models":
-        text += f"\n\n(default model: {DEFAULT_MODEL})"
+        try:
+            text += f"\n\n(default model: {await _discover_default_model()})"
+        except AgyError as e:
+            text += f"\n\n(default model: unknown: {e})"
     return text
 
 
